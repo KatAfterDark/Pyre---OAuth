@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../services/chat_api.dart';
+import '../services/chatgpt_oauth.dart';
 import '../services/hub_provider.dart';
 import '../services/lan_client.dart';
 import '../services/model_metadata.dart';
@@ -16,6 +17,7 @@ import '../services/prompt_post_processing.dart';
 import '../services/resolvers.dart' show isProviderHostAllowed;
 import '../state/app_store.dart';
 import '../theme.dart';
+import '../widgets/chatgpt_sign_in.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/how_it_works_card.dart';
 import 'model_picker_sheet.dart';
@@ -226,7 +228,10 @@ class _ApiConnectionsScreenState extends State<ApiConnectionsScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                p.baseUrl,
+                                p.format == ApiFormat.chatgpt
+                                    ? 'ChatGPT · '
+                                        '${ChatGptAuth.current(p)?.label ?? 'not signed in'}'
+                                    : p.baseUrl,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -823,6 +828,148 @@ Future<void> _testConnection(
   }
 }
 
+/// "Test" for a ChatGPT connection: refresh the session if needed and load
+/// the account's model catalog (proves the token + workspace work without
+/// spending a message of the plan's usage).
+Future<void> _testChatGpt(
+  BuildContext context,
+  ChatGptCredentials? creds,
+  TextEditingController modelCtl,
+  ApiProvider? existing,
+) async {
+  final messenger = ScaffoldMessenger.of(context);
+  if (creds == null) {
+    messenger.showSnackBar(
+        const SnackBar(content: Text('Sign in with ChatGPT first.')));
+    return;
+  }
+  final temp = ApiProvider(
+    id: existing?.id ?? 'pick',
+    name: 'test',
+    baseUrl: kChatGptCodexBaseUrl,
+    apiKey: creds.encode(),
+    model: modelCtl.text.trim(),
+    format: ApiFormat.chatgpt,
+  );
+  try {
+    final models =
+        await fetchChatGptModels(temp, refresh: true, fallback: false);
+    final model = modelCtl.text.trim();
+    final note = model.isEmpty
+        ? ' — pick a model before chatting.'
+        : models.any((m) => m.slug == model)
+            ? ''
+            : ' — but "$model" isn\'t in your plan\'s model list.';
+    messenger.showSnackBar(SnackBar(
+        content: Text('Connected as ${creds.label} ✓ '
+            '(${models.length} models)$note')));
+  } catch (e) {
+    messenger.showSnackBar(SnackBar(content: Text('ChatGPT test failed: $e')));
+  }
+}
+
+/// Status + actions for the ChatGPT subscription inside the provider editor.
+class _ChatGptAccountCard extends StatelessWidget {
+  final ChatGptCredentials? creds;
+  final bool busy;
+  final bool canSignIn;
+  final VoidCallback onSignIn;
+  final VoidCallback onSignOut;
+  final VoidCallback onUseApiKey;
+  const _ChatGptAccountCard({
+    required this.creds,
+    required this.busy,
+    required this.canSignIn,
+    required this.onSignIn,
+    required this.onSignOut,
+    required this.onUseApiKey,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = creds;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: EmberColors.bgElevated,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+            color: c == null ? EmberColors.stroke : EmberColors.primary),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                c == null ? Icons.account_circle_outlined : Icons.verified_user,
+                size: 18,
+                color: c == null ? EmberColors.textMid : EmberColors.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  c == null ? 'Not signed in' : c.label,
+                  style: TextStyle(
+                      color: EmberColors.textHigh,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13),
+                ),
+              ),
+              if (busy)
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: EmberColors.primary),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            c == null
+                ? 'Uses your ChatGPT Plus / Pro plan instead of an API key. '
+                    'Replies count against your plan\'s Codex usage limits.'
+                : 'Replies use your ChatGPT plan\'s Codex usage. The sign-in '
+                    'stays on this device and refreshes itself.',
+            style: TextStyle(
+                color: EmberColors.textMid, fontSize: 11, height: 1.4),
+          ),
+          if (!canSignIn && c == null) ...[
+            const SizedBox(height: 6),
+            Text(
+              'ChatGPT sign-in is available in the Android app.',
+              style: TextStyle(
+                  color: EmberColors.danger, fontSize: 11, height: 1.4),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              if (canSignIn)
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.login, size: 16),
+                  label: Text(
+                      c == null ? 'Sign in with ChatGPT' : 'Sign in again'),
+                  onPressed: onSignIn,
+                ),
+              if (c != null)
+                TextButton(onPressed: onSignOut, child: const Text('Sign out')),
+              TextButton(
+                onPressed: onUseApiKey,
+                child: const Text('Use an API key instead'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Curated list of OpenAI-compatible providers commonly used for roleplay.
 ///
 /// Order matters — first item is the recommended default for newcomers.
@@ -916,14 +1063,32 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
   final ctxCtl = TextEditingController(
     text: existing?.contextWindow?.toString() ?? '',
   );
+  // ChatGPT connections edit `reasoning_effort` through their own dropdown,
+  // so keep it out of the raw JSON box (the dropdown wins on save).
+  final initialExtras = <String, dynamic>{...?existing?.extraParams};
+  if (existing?.format == ApiFormat.chatgpt) {
+    initialExtras.remove('reasoning_effort');
+  }
   final extraParamsCtl = TextEditingController(
-    text: (existing?.extraParams.isNotEmpty ?? false)
-        ? const JsonEncoder.withIndent('  ').convert(existing!.extraParams)
+    text: initialExtras.isNotEmpty
+        ? const JsonEncoder.withIndent('  ').convert(initialExtras)
         : '',
   );
   ProviderKind kind = existing?.kind ?? ProviderKind.external_;
   // Pyre 1.1.3: the wire format (OpenAI-compatible vs native Anthropic).
   ApiFormat format = existing?.format ?? ApiFormat.openai;
+  // ChatGPT subscription (OAuth) state: the signed-in session (null = signed
+  // out) and the reasoning-effort choice (null = model default).
+  ChatGptCredentials? gptCreds =
+      existing != null && existing.format == ApiFormat.chatgpt
+          ? ChatGptAuth.current(existing)
+          : null;
+  final rawEffort = existing?.format == ApiFormat.chatgpt
+      ? existing!.extraParams['reasoning_effort']
+      : null;
+  String? gptEffort =
+      rawEffort is String && rawEffort.isNotEmpty ? rawEffort : null;
+  bool gptBusy = false;
   // Wave CY.18.120: preload-on-launch toggle (localhost only). Mutated via
   // setState alongside `kind`, persisted onto the saved ApiProvider below.
   bool warmUp = existing?.warmUpOnLaunch ?? true;
@@ -932,6 +1097,44 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
   PromptPostProcessing postProcessing =
       existing?.promptPostProcessing ?? PromptPostProcessing.none;
   String? extraParamsError;
+
+  // Runs the browser sign-in and, on success, flips this editor into a
+  // ChatGPT connection (fixed base URL, no key field, first catalog model).
+  Future<void> signInChatGpt(
+      BuildContext ctx, void Function(void Function()) setState) async {
+    final creds = await runChatGptSignIn(ctx);
+    if (creds == null || !ctx.mounted) return;
+    setState(() {
+      gptCreds = creds;
+      format = ApiFormat.chatgpt;
+      kind = ProviderKind.external_;
+      urlCtl.text = kChatGptCodexBaseUrl;
+      keyCtl.clear();
+      final n = nameCtl.text.trim();
+      if (n.isEmpty || n == 'New provider') {
+        final plan = creds.planType;
+        nameCtl.text = plan == null || plan.isEmpty
+            ? 'ChatGPT'
+            : 'ChatGPT ${plan[0].toUpperCase()}${plan.substring(1)}';
+      }
+      gptBusy = modelCtl.text.trim().isEmpty;
+    });
+    if (modelCtl.text.trim().isNotEmpty) return;
+    final models = await fetchChatGptModels(ApiProvider(
+      id: existing?.id ?? 'pick',
+      name: nameCtl.text,
+      baseUrl: kChatGptCodexBaseUrl,
+      apiKey: creds.encode(),
+      format: ApiFormat.chatgpt,
+    ));
+    if (!ctx.mounted) return;
+    setState(() {
+      gptBusy = false;
+      if (modelCtl.text.trim().isEmpty && models.isNotEmpty) {
+        modelCtl.text = models.first.slug;
+      }
+    });
+  }
 
   await showDialog<void>(
     context: context,
@@ -948,6 +1151,25 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
               children: [
                 // 2026-07-03: caption the two segmented controls — a novice
                 // couldn't tell them apart (both were unlabeled pill rows).
+                if (format == ApiFormat.chatgpt) ...[
+                  _DialogFieldLabel('ChatGPT subscription'),
+                  _ChatGptAccountCard(
+                    creds: gptCreds,
+                    busy: gptBusy,
+                    canSignIn: chatGptSignInSupported,
+                    onSignIn: () => signInChatGpt(ctx, setState),
+                    onSignOut: () => setState(() => gptCreds = null),
+                    onUseApiKey: () => setState(() {
+                      format = ApiFormat.openai;
+                      gptCreds = null;
+                      keyCtl.clear();
+                      if (urlCtl.text.trim() == kChatGptCodexBaseUrl) {
+                        urlCtl.clear();
+                      }
+                    }),
+                  ),
+                ],
+                if (format != ApiFormat.chatgpt) ...[
                 _DialogFieldLabel('Where it runs'),
                 SegmentedButton<ProviderKind>(
                   segments: const [
@@ -998,6 +1220,17 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                     });
                   },
                 ),
+                if (chatGptSignInSupported) ...[
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.account_circle_outlined, size: 18),
+                      label: const Text('Sign in with ChatGPT (Plus / Pro)'),
+                      onPressed: () => signInChatGpt(ctx, setState),
+                    ),
+                  ),
+                ],
                 if (format == ApiFormat.anthropic) ...[
                   const SizedBox(height: 6),
                   Text(
@@ -1038,6 +1271,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                     ),
                   ),
                 ],
+                ],
                 const SizedBox(height: 12),
                 TextField(
                   controller: nameCtl,
@@ -1050,6 +1284,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                 // backfill Name + default Model when those are still empty
                 // (so picking "OpenRouter" on a fresh row sets all three,
                 // but doesn't clobber a name the user already wrote).
+                if (format != ApiFormat.chatgpt)
                 TextField(
                   controller: urlCtl,
                   decoration: InputDecoration(
@@ -1110,6 +1345,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                         : null,
                   ),
                 ),
+              if (format != ApiFormat.chatgpt) ...[
               const SizedBox(height: 12),
               TextField(
                 controller: keyCtl,
@@ -1125,6 +1361,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                   helperMaxLines: 2,
                 ),
               ),
+              ],
               const SizedBox(height: 12),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
@@ -1132,9 +1369,11 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                   Expanded(
                     child: TextField(
                       controller: modelCtl,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: 'Model',
-                        hintText: 'gpt-4o-mini',
+                        hintText: format == ApiFormat.chatgpt
+                            ? kChatGptDefaultModel
+                            : 'gpt-4o-mini',
                       ),
                     ),
                   ),
@@ -1149,14 +1388,30 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                         id: 'pick',
                         name: nameCtl.text.trim(),
                         kind: kind,
-                        baseUrl: urlCtl.text.trim(),
-                        apiKey: keyCtl.text.trim(),
+                        baseUrl: format == ApiFormat.chatgpt
+                            ? kChatGptCodexBaseUrl
+                            : urlCtl.text.trim(),
+                        apiKey: format == ApiFormat.chatgpt
+                            ? (gptCreds?.encode() ?? '')
+                            : keyCtl.text.trim(),
                         model: modelCtl.text.trim(),
                         // 2026-07-03: carry the format so the picker probes
                         // /models with the right dialect (Anthropic browse
                         // used to 401 with Bearer).
                         format: format,
                       );
+                      if (format == ApiFormat.chatgpt) {
+                        if (gptCreds == null) {
+                          ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(
+                              content: Text('Sign in with ChatGPT first.')));
+                          return;
+                        }
+                        final picked = await showModelPicker(ctx, temp);
+                        if (picked != null && ctx.mounted) {
+                          setState(() => modelCtl.text = picked);
+                        }
+                        return;
+                      }
                       if (temp.baseUrl.isEmpty) {
                         ScaffoldMessenger.of(ctx).showSnackBar(
                           const SnackBar(
@@ -1188,6 +1443,39 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                   ),
                 ],
               ),
+              if (format == ApiFormat.chatgpt) ...[
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String?>(
+                  initialValue: gptEffort,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Reasoning effort',
+                  ),
+                  items: [
+                    const DropdownMenuItem<String?>(
+                        value: null, child: Text('Model default')),
+                    for (final e in const ['low', 'medium', 'high', 'xhigh'])
+                      DropdownMenuItem<String?>(value: e, child: Text(e)),
+                    if (gptEffort != null &&
+                        !const ['low', 'medium', 'high', 'xhigh']
+                            .contains(gptEffort))
+                      DropdownMenuItem<String?>(
+                          value: gptEffort, child: Text(gptEffort!)),
+                  ],
+                  onChanged: (v) => setState(() => gptEffort = v),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    'Lower = faster replies and less of your plan\'s usage. '
+                    'ChatGPT ignores temperature, max tokens and sampler '
+                    'settings from presets — reasoning models pick their own. '
+                    'Your system prompt, character card, lorebooks and memory '
+                    'are all still sent, in order.',
+                    style: TextStyle(fontSize: 11, color: EmberColors.textMid),
+                  ),
+                ),
+              ],
               if (kind == ProviderKind.localhost)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
@@ -1301,6 +1589,28 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                     },
                   ),
                   const SizedBox(height: 8),
+                  if (format == ApiFormat.chatgpt) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        'Merged into every ChatGPT request (Responses API '
+                        'fields). Sampler fields are dropped automatically.',
+                        style: TextStyle(
+                            color: EmberColors.textDim,
+                            fontSize: 11,
+                            height: 1.4),
+                      ),
+                    ),
+                    const _ParamHint(
+                      label: 'Shorter replies',
+                      body: '{"verbosity": "low"}',
+                    ),
+                    const _ParamHint(
+                      label: 'Fuller reasoning',
+                      body: '{"reasoning": {"summary": "detailed"}}',
+                    ),
+                  ],
+                  if (format != ApiFormat.chatgpt) ...[
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
@@ -1329,6 +1639,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                     label: 'HF Qwen-coder + others',
                     body: '{"enable_thinking": false}',
                   ),
+                  ],
                   const SizedBox(height: 4),
                   Text(
                     'Pyre-managed fields (model, messages, stream, '
@@ -1418,8 +1729,10 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
           // in the pile). This dialog now closes with just Test / Cancel /
           // Save — its actual job.
           TextButton(
-            onPressed: () => _testConnection(ctx, nameCtl, urlCtl, keyCtl,
-                modelCtl, kind, format, existing),
+            onPressed: () => format == ApiFormat.chatgpt
+                ? _testChatGpt(ctx, gptCreds, modelCtl, existing)
+                : _testConnection(ctx, nameCtl, urlCtl, keyCtl,
+                    modelCtl, kind, format, existing),
             child: const Text('Test'),
           ),
           TextButton(
@@ -1452,12 +1765,31 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
               final ctxRaw = ctxCtl.text.trim();
               final ctxWindow =
                   ctxRaw.isEmpty ? null : int.tryParse(ctxRaw);
+              final isGpt = format == ApiFormat.chatgpt;
+              if (isGpt) {
+                if (isNew && gptCreds == null) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(
+                      content: Text('Sign in with ChatGPT first.')));
+                  return;
+                }
+                if (gptEffort == null) {
+                  extras.remove('reasoning_effort');
+                } else {
+                  extras['reasoning_effort'] = gptEffort;
+                }
+                kind = ProviderKind.external_;
+              }
+              final keyToSave =
+                  isGpt ? (gptCreds?.encode() ?? '') : keyCtl.text.trim();
+              final urlToSave =
+                  isGpt ? kChatGptCodexBaseUrl : urlCtl.text.trim();
               // Security (audit round 16): never PERSIST the old host's key to a
               // new host. Origin changed but the key field still holds the stored
               // key → block; the user re-enters (or clears) the key for the new
               // host — a conscious act. (Egress-point guard: mirrors the Test
               // path, so neither test nor save can leak the key.)
-              if (providerKeyStaleForChangedHost(
+              if (!isGpt &&
+                  providerKeyStaleForChangedHost(
                   existing: existing,
                   currentUrl: urlCtl.text,
                   currentKey: keyCtl.text)) {
@@ -1476,8 +1808,8 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                       ? 'Provider'
                       : nameCtl.text.trim(),
                   kind: kind,
-                  baseUrl: urlCtl.text.trim(),
-                  apiKey: keyCtl.text.trim(),
+                  baseUrl: urlToSave,
+                  apiKey: keyToSave,
                   model: modelCtl.text.trim(),
                 );
                 // Wave CY.18.120: addProvider doesn't take warmUpOnLaunch, so
@@ -1503,8 +1835,8 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
               } else {
                 existing
                   ..name = nameCtl.text.trim()
-                  ..baseUrl = urlCtl.text.trim()
-                  ..apiKey = keyCtl.text.trim()
+                  ..baseUrl = urlToSave
+                  ..apiKey = keyToSave
                   ..model = modelCtl.text.trim()
                   ..kind = kind
                   ..extraParams = extras
@@ -1516,6 +1848,9 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
                   ..format = format;
                 store.updateProvider(existing);
                 savedProvider = existing;
+              }
+              if (isGpt && gptCreds != null) {
+                ChatGptAuth.remember(savedProvider.id, gptCreds!);
               }
               // Drop any cached auto-detected window — model/url/override
               // may have changed.
@@ -1536,7 +1871,7 @@ Future<void> _editProvider(BuildContext context, ApiProvider? existing) async {
               // it "just works" — no separate screen. Silent no-op on native
               // (kIsWeb false) or against a desktop hub (unsupported → 404).
               // The typed key rides once to the hub, which stores it.
-              if (kIsWeb) {
+              if (kIsWeb && !isGpt) {
                 unawaited(setHubProvider(
                   baseUrl: savedProvider.baseUrl,
                   model: savedProvider.model,

@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
 import '../services/chat_api.dart';
+import '../services/chatgpt_oauth.dart';
 import '../services/resolvers.dart' show isProviderHostAllowed;
 import '../theme.dart';
 
@@ -31,7 +32,44 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
     _fetch();
   }
 
+  /// ChatGPT subscription: list the account's Codex catalog (display names
+  /// shown as subtitles via [_labels]).
+  final Map<String, String> _labels = {};
+
+  Future<void> _fetchChatGpt() async {
+    try {
+      final models = await fetchChatGptModels(widget.provider,
+          refresh: true, fallback: false);
+      if (!mounted) return;
+      setState(() {
+        _labels
+          ..clear()
+          ..addEntries(models.map((m) => MapEntry(m.slug,
+              [m.label, if (m.description.isNotEmpty) m.description].join(' — '))));
+        _all = [for (final m in models) m.slug];
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _labels
+          ..clear()
+          ..addEntries(kChatGptFallbackModels.map((m) => MapEntry(m.slug, m.label)));
+        _all = [for (final m in kChatGptFallbackModels) m.slug];
+        _error = null;
+        _loading = false;
+      });
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+          content: Text('Couldn\'t load your live model list ($e) — showing '
+              'the built-in list instead.')));
+    }
+  }
+
   Future<void> _fetch() async {
+    if (widget.provider.format == ApiFormat.chatgpt) {
+      await _fetchChatGpt();
+      return;
+    }
     // Mega-audit 2026-06-05 (H-7): SSRF gate. A synced/imported External
     // provider could point baseUrl at an internal host; refuse to Browse it.
     // The explicit localhost kind (LM Studio/Ollama) stays allowed.
@@ -179,6 +217,14 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
                                   style: const TextStyle(
                                       fontFamily: 'monospace',
                                       fontSize: 13)),
+                              subtitle: _labels[id] == null
+                                  ? null
+                                  : Text(_labels[id]!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: 11,
+                                          color: EmberColors.textDim)),
                               onTap: () => Navigator.pop(context, id),
                             );
                           },

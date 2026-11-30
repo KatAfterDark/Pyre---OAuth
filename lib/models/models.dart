@@ -128,13 +128,26 @@ enum ProviderKind { external_, proxy, localhost }
 /// native Anthropic `/v1/messages` dialect (x-api-key + anthropic-version
 /// headers, top-level `system`, content-block SSE) so a Claude API key plugs in
 /// directly without an OpenAI-compatible proxy.
-enum ApiFormat { openai, anthropic }
+/// Wire format a provider speaks.
+///  - [openai]: OpenAI-compatible `/v1/chat/completions` (default).
+///  - [anthropic]: native Anthropic `/v1/messages`.
+///  - [chatgpt]: a ChatGPT Plus/Pro subscription signed in via OAuth, talking
+///    to the ChatGPT Codex backend in the Responses dialect. The provider's
+///    `apiKey` slot holds the encoded OAuth tokens (see
+///    lib/services/chatgpt_oauth.dart), never a real API key.
+enum ApiFormat { openai, anthropic, chatgpt }
 
-String apiFormatToString(ApiFormat f) =>
-    f == ApiFormat.anthropic ? 'anthropic' : 'openai';
+String apiFormatToString(ApiFormat f) => switch (f) {
+      ApiFormat.anthropic => 'anthropic',
+      ApiFormat.chatgpt => 'chatgpt',
+      ApiFormat.openai => 'openai',
+    };
 
-ApiFormat apiFormatFromString(String? s) =>
-    s == 'anthropic' ? ApiFormat.anthropic : ApiFormat.openai;
+ApiFormat apiFormatFromString(String? s) => switch (s) {
+      'anthropic' => ApiFormat.anthropic,
+      'chatgpt' => ApiFormat.chatgpt,
+      _ => ApiFormat.openai,
+    };
 
 class ApiProvider {
   String id;
@@ -291,7 +304,11 @@ class ApiProvider {
   /// key yields no `apiKeyEnc` field. The plaintext key is never emitted.
   Future<Map<String, dynamic>> toJsonEncrypted(SecretKey secret) async {
     final j = toJson();
-    if (apiKey.isNotEmpty) {
+    // ChatGPT OAuth tokens are device-bound: the refresh token ROTATES on
+    // every refresh, so two devices sharing one would knock each other out
+    // ("refresh_token_reused"). Never ship them over key-sync — each device
+    // signs in on its own.
+    if (apiKey.isNotEmpty && format != ApiFormat.chatgpt) {
       j['apiKeyEnc'] = await KeyCrypto.encryptApiKey(apiKey, secret);
     }
     return j;

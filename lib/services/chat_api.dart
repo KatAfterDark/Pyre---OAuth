@@ -17,9 +17,11 @@ import 'dart:io' show SocketException;
 
 import 'package:flutter/foundation.dart'
     show debugPrint, kIsWeb, visibleForTesting;
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
+import 'chatgpt_oauth.dart';
 import 'lan_client.dart';
 import 'llm_debug_log.dart';
 import 'param_policy.dart';
@@ -902,6 +904,658 @@ Future<String> _completeAnthropic({
   return anthropicTextFromMessage(obj);
 }
 
+// ---------------------------------------------------------------------------
+// ChatGPT subscription (OAuth) — Codex backend, Responses dialect.
+//
+// Pure helpers first (unit-tested in test/chatgpt_oauth_test.dart), then the
+// transport. Only reached for `provider.format == ApiFormat.chatgpt`; every
+// other provider's request path is untouched.
+//
+// What's preserved vs. a normal OpenAI-compatible provider:
+//  - The FULL assembled prompt (system prompt, character card, persona,
+//    lorebook, memory, examples, post-history instructions, depth prompts)
+//    is sent IN ORDER: system turns become `developer` messages at the exact
+//    position Pyre put them, so nothing has to be crammed into one block.
+//    (If the backend ever demands a top-level `instructions` string again,
+//    the transport retries once with the leading system block moved there.)
+//  - Vision: image attachments → `input_image` parts.
+//  - Reasoning: summaries stream into the usual `<think>` channel.
+//  - Stop sequences: the Responses API has no `stop`, so they are enforced
+//    client-side (the stream is cut the moment one appears).
+//  - Structured output: `response_format: json_object` → `text.format`.
+// What's NOT available (backend rejects them): temperature / top_p /
+// penalties / max tokens / sampler knobs — reasoning models ignore them.
+
+/// Request-body keys the Codex backend rejects or that Pyre manages itself.
+/// Stripped from `extraParams` / `extraBody` before they're spread in.
+const Set<String> _kChatGptDroppedKeys = {
+  'messages',
+  'temperature',
+  'top_p',
+  'top_k',
+  'top_a',
+  'min_p',
+  'typical_p',
+  'tfs',
+  'max_tokens',
+  'max_completion_tokens',
+  'max_output_tokens',
+  'frequency_penalty',
+  'presence_penalty',
+  'repetition_penalty',
+  'dry_multiplier',
+  'dry_base',
+  'dry_allowed_length',
+  'logit_bias',
+  'n',
+  'seed',
+  'stop',
+  'stream_options',
+  'include_reasoning',
+  'enable_thinking',
+  'reasoning_effort',
+  'verbosity',
+  'response_format',
+};
+
+Map<String, dynamic> _chatGptMessage(String role, List<Map<String, dynamic>> content) =>
+    {'type': 'message', 'role': role, 'content': content};
+
+/// Translate Pyre's assembled turns + options into a Codex `/responses` body.
+///
+/// [systemAsInstructions] = false (default): every system turn becomes a
+/// `developer` message in place. true: the LEADING system turns go into the
+/// top-level `instructions` string and any later ones become `user` turns
+/// (the compatibility shape for a backend that insists on `instructions`).
+Map<String, dynamic> buildChatGptResponsesBody({
+  required List<ChatTurn> messages,
+  required String model,
+  Map<String, dynamic>? extraParams,
+  Map<String, dynamic>? extraBody,
+  bool systemAsInstructions = false,
+  String? promptCacheKey,
+}) {
+  final input = <Map<String, dynamic>>[];
+  final instructions = <String>[];
+  var seenNonSystem = false;
+  for (final m in messages) {
+    final text = m.content;
+    if (m.role == 'system') {
+      if (text.trim().isEmpty) continue;
+      if (systemAsInstructions && !seenNonSystem) {
+        instructions.add(text);
+      } else {
+        input.add(_chatGptMessage(
+          systemAsInstructions ? 'user' : 'developer',
+          [
+            {'type': 'input_text', 'text': text},
+          ],
+        ));
+      }
+      continue;
+    }
+    seenNonSystem = true;
+    if (m.role == 'assistant') {
+      if (text.isEmpty) continue;
+      input.add(_chatGptMessage('assistant', [
+        {'type': 'output_text', 'text': text},
+      ]));
+      continue;
+    }
+    final parts = <Map<String, dynamic>>[
+      if (text.isNotEmpty) {'type': 'input_text', 'text': text},
+      for (final url in m.imageDataUrls ?? const <String>[])
+        {'type': 'input_image', 'image_url': url},
+    ];
+    if (parts.isEmpty) continue;
+    input.add(_chatGptMessage('user', parts));
+  }
+  // Every call type Pyre makes ends on a user/system ask, but a few utility
+  // calls are system-only. Make sure the model has a user turn to answer.
+  if (!input.any((i) => i['role'] == 'user')) {
+    if (input.isNotEmpty && input.last['role'] == 'developer') {
+      input.last['role'] = 'user';
+    } else if (instructions.isNotEmpty && input.isEmpty) {
+      input.add(_chatGptMessage('user', [
+        {'type': 'input_text', 'text': 'Continue.'},
+      ]));
+    }
+  }
+
+  // Merge the two extra-param sources (provider extras, then per-call extras).
+  final extras = <String, dynamic>{...?extraParams, ...?extraBody};
+  final reasoning = <String, dynamic>{
+    'summary': 'auto',
+    if (extras['reasoning'] is Map)
+      ...(extras['reasoning'] as Map).cast<String, dynamic>(),
+  };
+  final effort = extras['reasoning_effort'];
+  if (effort is String && effort.isNotEmpty) reasoning['effort'] = effort;
+  // `{"reasoning": {"effort": "none"}}` (the Qwen-style "off" hint some users
+  // paste) isn't a Codex level — the lowest real one is "low".
+  if (reasoning['effort'] == 'none' || reasoning['effort'] == 'minimal') {
+    reasoning['effort'] = 'low';
+  }
+  final text = <String, dynamic>{
+    if (extras['text'] is Map) ...(extras['text'] as Map).cast<String, dynamic>(),
+  };
+  final verbosity = extras['verbosity'];
+  if (verbosity is String && verbosity.isNotEmpty) text['verbosity'] = verbosity;
+  final rf = extras['response_format'];
+  if (rf is Map && rf['type'] is String && rf['type'] != 'text') {
+    text['format'] = rf['type'] == 'json_schema' && rf['json_schema'] is Map
+        ? {'type': 'json_schema', ...(rf['json_schema'] as Map).cast<String, dynamic>()}
+        : {'type': rf['type']};
+  }
+
+  final body = <String, dynamic>{
+    for (final e in extras.entries)
+      if (!_kChatGptDroppedKeys.contains(e.key) &&
+          e.key != 'reasoning' &&
+          e.key != 'text')
+        e.key: e.value,
+    'model': model,
+    if (instructions.isNotEmpty) 'instructions': instructions.join('\n\n'),
+    'input': input,
+    'tools': const <dynamic>[],
+    'tool_choice': 'auto',
+    'parallel_tool_calls': false,
+    'reasoning': reasoning,
+    'store': false,
+    'stream': true,
+    if (text.isNotEmpty) 'text': text,
+    if (promptCacheKey != null && promptCacheKey.isNotEmpty)
+      'prompt_cache_key': promptCacheKey,
+  };
+  return body;
+}
+
+/// Minimal-safe retry body: drop every non-essential key (custom extras,
+/// `text`, reasoning overrides) — the Responses analogue of [minimalRetryBody].
+Map<String, dynamic> minimalChatGptRetryBody(Map<String, dynamic> body) {
+  const keep = {
+    'model',
+    'instructions',
+    'input',
+    'tools',
+    'tool_choice',
+    'parallel_tool_calls',
+    'store',
+    'stream',
+    'prompt_cache_key',
+  };
+  return {
+    for (final e in body.entries)
+      if (keep.contains(e.key)) e.key: e.value,
+  };
+}
+
+/// One decoded Codex SSE event.
+class ChatGptStreamEvent {
+  /// 'text' | 'reasoning' | 'done' | 'error' | 'ignore'
+  final String kind;
+  final String text;
+
+  /// For `done`: `stop` or `length` (or the backend's incomplete reason).
+  final String? finishReason;
+
+  /// For `done`: the final response object (used when no deltas arrived).
+  final Map<String, dynamic>? response;
+  const ChatGptStreamEvent(this.kind,
+      {this.text = '', this.finishReason, this.response});
+  static const ignore = ChatGptStreamEvent('ignore');
+}
+
+String _chatGptErrorText(dynamic err, String fallback) {
+  if (err is Map) {
+    final msg = err['message'];
+    if (msg is String && msg.isNotEmpty) return msg;
+    final code = err['code'] ?? err['type'];
+    if (code is String && code.isNotEmpty) return code;
+  }
+  if (err is String && err.isNotEmpty) return err;
+  return fallback;
+}
+
+/// Classify one parsed SSE `data:` object from the Codex backend. Pure.
+ChatGptStreamEvent parseChatGptStreamEvent(Map<String, dynamic> obj) {
+  final type = obj['type'];
+  switch (type) {
+    case 'response.output_text.delta':
+      final d = obj['delta'];
+      return d is String && d.isNotEmpty
+          ? ChatGptStreamEvent('text', text: d)
+          : ChatGptStreamEvent.ignore;
+    case 'response.reasoning_summary_text.delta':
+    case 'response.reasoning_text.delta':
+      final d = obj['delta'];
+      return d is String && d.isNotEmpty
+          ? ChatGptStreamEvent('reasoning', text: d)
+          : ChatGptStreamEvent.ignore;
+    case 'response.reasoning_summary_part.added':
+      // New summary paragraph — separate it from the previous one.
+      final idx = obj['summary_index'];
+      return idx is num && idx > 0
+          ? const ChatGptStreamEvent('reasoning', text: '\n\n')
+          : ChatGptStreamEvent.ignore;
+    case 'response.completed':
+    case 'response.done':
+      final r = obj['response'];
+      return ChatGptStreamEvent('done',
+          finishReason: 'stop',
+          response: r is Map ? r.cast<String, dynamic>() : null);
+    case 'response.incomplete':
+      final r = obj['response'];
+      String reason = 'length';
+      if (r is Map) {
+        final det = r['incomplete_details'];
+        final why = det is Map ? det['reason'] : null;
+        if (why is String && why.isNotEmpty && why != 'max_output_tokens') {
+          reason = why;
+        }
+      }
+      return ChatGptStreamEvent('done',
+          finishReason: reason,
+          response: r is Map ? r.cast<String, dynamic>() : null);
+    case 'response.failed':
+      final r = obj['response'];
+      return ChatGptStreamEvent('error',
+          text: _chatGptErrorText(r is Map ? r['error'] : null,
+              'ChatGPT reported the response as failed.'));
+    case 'error':
+      return ChatGptStreamEvent('error',
+          text: _chatGptErrorText(obj['error'] ?? obj, 'ChatGPT stream error.'));
+  }
+  return ChatGptStreamEvent.ignore;
+}
+
+/// Concatenate the visible `output_text` parts of a final Responses object.
+/// Used when the backend sent the answer only in `response.completed`.
+String chatGptTextFromResponse(Map<String, dynamic>? response) {
+  final out = response?['output'];
+  if (out is! List) return '';
+  final buf = StringBuffer();
+  for (final item in out) {
+    if (item is! Map || item['type'] != 'message') continue;
+    final content = item['content'];
+    if (content is! List) continue;
+    for (final c in content) {
+      if (c is Map && c['type'] == 'output_text' && c['text'] is String) {
+        buf.write(c['text'] as String);
+      }
+    }
+  }
+  return buf.toString();
+}
+
+/// Friendly message for a Codex backend HTTP error body. Handles the
+/// subscription usage-limit shape (`usage_limit_reached` + reset timer).
+String chatGptHttpErrorMessage(int status, String body) {
+  Map? err;
+  try {
+    final j = jsonDecode(body);
+    if (j is Map) err = j['error'] is Map ? j['error'] as Map : j;
+  } catch (_) {}
+  final type = (err?['type'] ?? err?['code'])?.toString() ?? '';
+  final msg = err?['message'] is String ? err!['message'] as String : '';
+  if (status == 429 || type.contains('usage_limit')) {
+    final secs = (err?['resets_in_seconds'] as num?)?.toInt();
+    final plan = err?['plan_type'] is String ? ' (${err!['plan_type']})' : '';
+    String when = '';
+    if (secs != null && secs > 0) {
+      final h = secs ~/ 3600;
+      final m = (secs % 3600) ~/ 60;
+      when = ' Resets in ${h > 0 ? '${h}h ' : ''}${m}m.';
+    }
+    return 'ChatGPT usage limit reached for your plan$plan.$when'
+        '${msg.isNotEmpty && !type.contains('usage_limit') ? ' ($msg)' : ''}';
+  }
+  if (status == 401 || status == 403) {
+    return 'ChatGPT rejected the sign-in (HTTP $status). Open API '
+        'Connections and sign in with ChatGPT again.'
+        '${msg.isNotEmpty ? ' ($msg)' : ''}';
+  }
+  if (msg.isNotEmpty) return 'ChatGPT error (HTTP $status): $msg';
+  final snippet = body.length > 300 ? '${body.substring(0, 300)}…' : body;
+  return 'ChatGPT error (HTTP $status)${snippet.isEmpty ? '' : ': $snippet'}';
+}
+
+/// Client-side stop-sequence enforcement for a transport with no `stop`
+/// parameter. Feed visible text through [add]; it returns what is safe to
+/// show now, holding back just enough tail to catch a stop sequence split
+/// across chunks. Once [stopped], everything after the match is discarded.
+class StopSequenceFilter {
+  final List<String> _stops;
+  final int _hold;
+  String _pending = '';
+  bool stopped = false;
+  StopSequenceFilter(List<String>? stops)
+      : _stops = [for (final s in stops ?? const <String>[]) if (s.isNotEmpty) s],
+        _hold = (stops ?? const <String>[])
+            .fold<int>(0, (m, s) => s.length > m ? s.length : m);
+
+  bool get active => _stops.isNotEmpty;
+
+  String add(String chunk) {
+    if (stopped) return '';
+    if (!active) return chunk;
+    _pending += chunk;
+    var cut = -1;
+    for (final s in _stops) {
+      final i = _pending.indexOf(s);
+      if (i >= 0 && (cut < 0 || i < cut)) cut = i;
+    }
+    if (cut >= 0) {
+      stopped = true;
+      final out = _pending.substring(0, cut);
+      _pending = '';
+      return out;
+    }
+    final safe = _pending.length - (_hold - 1);
+    if (safe <= 0) return '';
+    final out = _pending.substring(0, safe);
+    _pending = _pending.substring(safe);
+    return out;
+  }
+
+  /// Release whatever is still held back (stream ended without a match).
+  String flush() {
+    if (stopped) return '';
+    final out = _pending;
+    _pending = '';
+    return out;
+  }
+}
+
+/// Stable cache key so the backend can reuse the (large, mostly static)
+/// prompt prefix across turns of the same chat — cheaper on usage limits.
+String? _chatGptPromptCacheKey(ApiProvider provider, List<ChatTurn> messages) {
+  for (final m in messages) {
+    if (m.role == 'system' && m.content.trim().isNotEmpty) {
+      final head = m.content.length > 4000 ? m.content.substring(0, 4000) : m.content;
+      final digest = crypto.sha256.convert(utf8.encode('${provider.id}|$head')).toString();
+      return 'pyre-${digest.substring(0, 32)}';
+    }
+  }
+  return null;
+}
+
+/// Stream a reply from the ChatGPT Codex backend using the provider's OAuth
+/// session. Mirrors [streamChatCompletion]'s contract: yields visible text,
+/// `<think>`-wrapped reasoning, and the finish-reason sentinel at the end.
+Stream<String> _streamChatGpt({
+  required ApiProvider provider,
+  required List<ChatTurn> messages,
+  List<String>? stop,
+  String? debugTag,
+  Map<String, dynamic>? extraBody,
+  void Function()? onParamFallback,
+}) async* {
+  final shaped =
+      applyPromptPostProcessing(messages, provider.promptPostProcessing);
+  final url = Uri.parse('${chatGptBaseUrl(provider)}/responses');
+  final model =
+      provider.model.trim().isEmpty ? kChatGptDefaultModel : provider.model.trim();
+  final cacheKey = _chatGptPromptCacheKey(provider, shaped);
+  var systemAsInstructions = false;
+  var minimal = false;
+  Map<String, dynamic> makeBody() {
+    final b = buildChatGptResponsesBody(
+      messages: shaped,
+      model: model,
+      extraParams: provider.extraParams.isEmpty ? null : provider.extraParams,
+      extraBody: extraBody,
+      systemAsInstructions: systemAsInstructions,
+      promptCacheKey: cacheKey,
+    );
+    return minimal ? minimalChatGptRetryBody(b) : b;
+  }
+
+  var body = makeBody();
+
+  final bool shouldLog = debugTag != null && LlmDebugLog.instance.enabled;
+  final Stopwatch? logSw = shouldLog ? (Stopwatch()..start()) : null;
+  final StringBuffer? logBuf = shouldLog ? StringBuffer() : null;
+  String? logFinishReason;
+  var logDone = false;
+  void emitDebugRecord() {
+    if (!shouldLog || logDone) return;
+    logDone = true;
+    try {
+      LlmDebugLog.instance.record(
+        LlmCallRecord(
+          ts: DateTime.now().millisecondsSinceEpoch,
+          feature: debugTag,
+          provider: provider.name,
+          model: model,
+          messages: (body['input'] as List?) ?? const <dynamic>[],
+          sampling: <String, dynamic>{
+            for (final e in body.entries)
+              if (e.key != 'input') e.key: e.value,
+          },
+          response: logBuf?.toString() ?? '',
+          finishReason: logFinishReason,
+          durationMs: logSw?.elapsedMilliseconds ?? 0,
+        ),
+      );
+    } catch (_) {}
+  }
+
+  ChatGptCredentials creds;
+  try {
+    creds = await ChatGptAuth.ensureFresh(provider);
+  } on ChatGptAuthException catch (e) {
+    throw ChatApiError(e.message,
+        statusCode: e.statusCode ?? 401, kind: ChatApiErrorKind.server);
+  }
+
+  final client = debugHttpClientFactory?.call() ?? http.Client();
+  try {
+    Future<http.StreamedResponse> send() async {
+      final r = http.Request('POST', url);
+      r.headers.addAll({
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+        ...chatGptBackendHeaders(creds),
+        ..._sanitiseHeaders(provider.headers),
+      });
+      r.body = jsonEncode(body);
+      try {
+        return await client.send(r).timeout(
+              const Duration(seconds: 45),
+              onTimeout: () => throw ChatApiError.timeout(
+                'Timed out connecting to ChatGPT.',
+              ),
+            );
+      } catch (e) {
+        throw _classifyNetworkError(e);
+      }
+    }
+
+    String scrub(String s) => scrubProviderBody(
+          s,
+          apiKey: creds.accessToken,
+        ).replaceAll(creds.refreshToken, '[redacted]');
+
+    var resp = await send();
+    // Up to three corrective retries, each for a distinct cause, each at most
+    // once: expired token → refresh; backend wants `instructions` → move the
+    // leading system block there; rejected param → minimal body.
+    var refreshed = false;
+    for (var attempt = 0; attempt < 3 && resp.statusCode >= 400; attempt++) {
+      final errBody = scrub(await resp.stream.bytesToString());
+      final lower = errBody.toLowerCase();
+      if (resp.statusCode == 401 && !refreshed) {
+        refreshed = true;
+        try {
+          creds = await ChatGptAuth.ensureFresh(provider, force: true);
+        } on ChatGptAuthException catch (e) {
+          throw ChatApiError(e.message, statusCode: 401);
+        }
+      } else if (resp.statusCode == 400 &&
+          !systemAsInstructions &&
+          lower.contains('instructions') &&
+          (lower.contains('required') ||
+              lower.contains('missing') ||
+              lower.contains('must'))) {
+        systemAsInstructions = true;
+        body = makeBody();
+      } else if (resp.statusCode >= 400 &&
+          resp.statusCode < 500 &&
+          resp.statusCode != 429 &&
+          !minimal &&
+          isUnsupportedParamError(errBody)) {
+        minimal = true;
+        body = makeBody();
+        if (onParamFallback != null) {
+          try {
+            onParamFallback();
+          } catch (_) {}
+        }
+      } else {
+        throw ChatApiError(
+          chatGptHttpErrorMessage(resp.statusCode, errBody),
+          statusCode: resp.statusCode,
+        );
+      }
+      resp = await send();
+    }
+    if (resp.statusCode >= 400) {
+      final errBody = scrub(await resp.stream.bytesToString());
+      throw ChatApiError(
+        chatGptHttpErrorMessage(resp.statusCode, errBody),
+        statusCode: resp.statusCode,
+      );
+    }
+
+    final lines = resp.stream
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .timeout(
+          // Reasoning models can think silently for a while before the first
+          // token; give them more room than a chat-completions stream.
+          const Duration(seconds: 120),
+          onTimeout: (sink) {
+            sink.addError(ChatApiError.timeout(
+              'Stream stalled — no data from ChatGPT for two minutes.',
+            ));
+            sink.close();
+          },
+        );
+    final stopFilter = StopSequenceFilter(stop);
+    var openedThink = false;
+    var sawText = false;
+    String? finish;
+    var droppedFrames = 0;
+    Object? lastDropError;
+    await for (final line in lines) {
+      if (line.isEmpty || !line.startsWith('data:')) continue;
+      final payload = sseDataPayload(line).trim();
+      if (payload.isEmpty || payload == '[DONE]') continue;
+      ChatGptStreamEvent ev;
+      try {
+        final decoded = jsonDecode(payload);
+        if (decoded is! Map) continue;
+        ev = parseChatGptStreamEvent(decoded.cast<String, dynamic>());
+      } catch (e) {
+        droppedFrames++;
+        lastDropError = e;
+        continue;
+      }
+      if (ev.kind == 'error') {
+        throw ChatApiError(scrub(ev.text));
+      }
+      if (ev.kind == 'reasoning') {
+        if (sawText) continue; // late summary after visible text — skip
+        if (!openedThink) {
+          logBuf?.write('<think>');
+          yield '<think>';
+          openedThink = true;
+        }
+        logBuf?.write(ev.text);
+        yield ev.text;
+        continue;
+      }
+      if (ev.kind == 'text' || ev.kind == 'done') {
+        var piece = ev.kind == 'text' ? ev.text : '';
+        if (ev.kind == 'done' && !sawText) {
+          // No deltas arrived — fall back to the final response's text.
+          piece = chatGptTextFromResponse(ev.response);
+        }
+        if (piece.isNotEmpty) {
+          sawText = true;
+          if (openedThink) {
+            logBuf?.write('</think>');
+            yield '</think>';
+            openedThink = false;
+          }
+          final visible = stopFilter.add(piece);
+          if (visible.isNotEmpty) {
+            logBuf?.write(visible);
+            yield visible;
+          }
+          if (stopFilter.stopped) {
+            finish = 'stop';
+            break;
+          }
+        }
+        if (ev.kind == 'done') {
+          finish = ev.finishReason;
+          break;
+        }
+      }
+    }
+    final tail = stopFilter.flush();
+    if (tail.isNotEmpty) {
+      if (openedThink) {
+        yield '</think>';
+        openedThink = false;
+      }
+      logBuf?.write(tail);
+      yield tail;
+    }
+    if (openedThink) yield '</think>';
+    if (droppedFrames > 0) {
+      final errKind =
+          lastDropError == null ? 'unknown' : lastDropError.runtimeType.toString();
+      yield '$pyreDroppedFramesSentinelOpen$droppedFrames:$errKind$pyreDroppedFramesSentinelClose';
+    }
+    if (finish != null) {
+      logFinishReason = finish;
+      yield '$pyreFinishSentinelOpen$finish$pyreFinishSentinelClose';
+    }
+  } finally {
+    client.close();
+    emitDebugRecord();
+  }
+}
+
+/// One-shot completion over the ChatGPT backend (it only streams, so this
+/// accumulates and strips reasoning / sentinels like [completeChat] callers
+/// expect).
+Future<String> _completeChatGpt({
+  required ApiProvider provider,
+  required List<ChatTurn> messages,
+  List<String>? stop,
+  String? debugTag,
+  Map<String, dynamic>? extraBody,
+}) async {
+  final buf = StringBuffer();
+  await for (final chunk in _streamChatGpt(
+    provider: provider,
+    messages: messages,
+    stop: stop,
+    debugTag: debugTag,
+    extraBody: extraBody,
+  )) {
+    buf.write(chunk);
+  }
+  final raw = buf.toString();
+  final stripped = stripStreamArtifacts(raw);
+  if (stripped.isNotEmpty) return stripped;
+  return recoverReasoningFromRaw(raw) ?? '';
+}
+
 /// Streams partial completions as they arrive. The returned stream yields
 /// incremental text chunks (not the cumulative buffer). Cancel the
 /// subscription to abort the request.
@@ -958,6 +1612,19 @@ Stream<String> streamChatCompletion({
       provider: provider,
       messages: messages,
       stop: stop,
+    );
+    return;
+  }
+  // ChatGPT subscription (OAuth): its own Responses-dialect transport. Checked
+  // before the baseUrl guard — the Codex base URL is implied.
+  if (provider.format == ApiFormat.chatgpt) {
+    yield* _streamChatGpt(
+      provider: provider,
+      messages: messages,
+      stop: stop,
+      debugTag: debugTag,
+      extraBody: extraBody,
+      onParamFallback: onParamFallback,
     );
     return;
   }
@@ -1430,6 +2097,15 @@ Future<String> completeChat({
   // one-shot waits for the whole response instead.
   Map<String, dynamic>? extraBody,
 }) async {
+  if (provider.format == ApiFormat.chatgpt) {
+    return _completeChatGpt(
+      provider: provider,
+      messages: messages,
+      stop: stop,
+      debugTag: debugTag,
+      extraBody: extraBody,
+    );
+  }
   if (provider.baseUrl.isEmpty) {
     throw ChatApiError('Provider has no baseUrl configured');
   }

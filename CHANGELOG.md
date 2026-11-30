@@ -5,6 +5,24 @@ All notable changes to Pyre are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and Pyre follows a leading-digit `MAJOR.MINOR.PATCH` version.
 
+## [Unreleased]
+
+### Added
+
+- **Sign in with ChatGPT (Android).** Use a ChatGPT Plus / Pro subscription as
+  a provider instead of a pay-per-token API key. API Connections → + →
+  *Sign in with ChatGPT (Plus / Pro)* opens the OpenAI sign-in page in your
+  browser; Pyre catches the redirect automatically (or you paste the final
+  address if Android paused Pyre meanwhile). Tokens live in the Android
+  Keystore-backed secure store, refresh themselves, and are never sent over
+  LAN key-sync. Replies go through the ChatGPT Codex backend and count against
+  your plan's Codex usage limits. The whole assembled prompt — system prompt,
+  character card, persona, lorebooks, memory, post-history instructions — is
+  still sent, in order. Vision, reasoning (`<think>`), Creator stop sequences
+  and structured output keep working; temperature / max tokens / sampler
+  settings are ignored (the backend rejects them). See
+  [docs/chatgpt-sign-in.md](docs/chatgpt-sign-in.md).
+
 ## [1.2.0] - 2026-07-07
 
 The "group & party" release, plus a Creator that finally edits like you'd

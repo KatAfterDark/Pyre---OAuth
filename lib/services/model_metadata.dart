@@ -24,6 +24,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
 import 'chat_api.dart' show buildChatUrl, scrubProviderBody;
+import 'chatgpt_oauth.dart';
 
 /// Extract a context-window size (tokens) from a single `/models` entry,
 /// scanning provider-specific field names in priority order. Pure; no
@@ -72,6 +73,22 @@ Future<int?> fetchContextWindow(ApiProvider provider) async {
   // Manual override always wins — the universal fallback.
   if (provider.contextWindow != null && provider.contextWindow! > 0) {
     return provider.contextWindow;
+  }
+  // ChatGPT subscription: the window comes from the Codex model catalog
+  // (no OpenAI-style /models listing on that backend).
+  if (provider.format == ApiFormat.chatgpt) {
+    if (provider.model.isEmpty) return kChatGptDefaultContextWindow;
+    final known = chatGptModelInfoFor(provider.id, provider.model);
+    if (known?.contextWindow != null) return known!.contextWindow;
+    try {
+      final models = await fetchChatGptModels(provider);
+      for (final m in models) {
+        if (m.slug == provider.model && m.contextWindow != null) {
+          return m.contextWindow;
+        }
+      }
+    } catch (_) {}
+    return kChatGptDefaultContextWindow;
   }
   if (provider.baseUrl.isEmpty || provider.model.isEmpty) return null;
 

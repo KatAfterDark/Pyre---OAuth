@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/models.dart';
 import '../theme.dart' show EmberColors;
+import '../services/chatgpt_oauth.dart';
 import '../services/attachment_migration.dart';
 import '../services/attachment_refs.dart';
 import '../services/attachment_store.dart';
@@ -865,6 +866,7 @@ class AppStore extends ChangeNotifier {
               'failed ($e) — re-paste in API Connections.');
         }
       }
+      _registerChatGptTokenHook();
 
       characters = _parseList<Character>(
           raw['characters'], 'characters', Character.fromJson);
@@ -2123,6 +2125,25 @@ class AppStore extends ChangeNotifier {
     }
     _bump();
     return p;
+  }
+
+  /// ChatGPT OAuth: when a session refreshes, its refresh token ROTATES. Push
+  /// the new tokens into every connection signed in to that same account (a
+  /// duplicate kept for a different model shares the session) — in memory and
+  /// in secure storage — WITHOUT bumping mtime / notifying: tokens are
+  /// device-local and never sync, and nothing visible changed.
+  void _registerChatGptTokenHook() {
+    ChatGptAuth.onCredentialsChanged = (accountKey, encoded) {
+      for (final p in providers) {
+        if (p.format != ApiFormat.chatgpt) continue;
+        final c = ChatGptCredentials.decode(p.apiKey);
+        if (c == null) continue;
+        if (ChatGptAuth.accountKeyFor(c, p.id) != accountKey) continue;
+        if (p.apiKey == encoded) continue;
+        p.apiKey = encoded;
+        SecureKeys.write(p.id, encoded);
+      }
+    };
   }
 
   void updateProvider(ApiProvider provider) {
