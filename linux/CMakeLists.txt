@@ -42,6 +42,13 @@ endif()
 function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_features(${TARGET} PUBLIC cxx_std_14)
   target_compile_options(${TARGET} PRIVATE -Wall -Werror)
+  # Newer CI compilers flag deprecations inside third-party plugin code
+  # (tray_manager's app_indicator_new, flutter_secure_storage's bundled
+  # json.hpp). Keep them as warnings instead of failing the whole build.
+  target_compile_options(${TARGET} PRIVATE
+    -Wno-error=deprecated-declarations
+    -Wno-error=deprecated-literal-operator
+    -Wno-unknown-warning-option)
   target_compile_options(${TARGET} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>")
   target_compile_definitions(${TARGET} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:NDEBUG>")
 endfunction()
