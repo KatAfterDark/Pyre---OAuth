@@ -40,13 +40,17 @@ import 'package:package_info_plus/package_info_plus.dart';
 /// fill in when the repo is up. Until then this URL 404s and the
 /// startup probe silently no-ops, which is the intended fail-safe.
 ///
-/// Points at the real org (`devemberteam-ops/pyre`). It goes live the moment
+/// This fork (KatAfterDark/Pyre---OAuth) checks ITS OWN `latest.json`, so the
+/// in-app "Update available" prompt points at the fork's releases instead of
+/// upstream's (an upstream build would drop the ChatGPT sign-in).
+///
+/// Originally pointed at upstream (`devemberteam-ops/pyre`). It goes live the moment
 /// that public repo exists with a `latest.json` at its root; until then the
 /// probe 404s and silently no-ops (the intended fail-safe). Release flow:
 ///   1. Push `latest.json` to the root of the repo (see docs/RELEASE.md)
 ///   2. Each new release bumps `latest` → every install starts comparing
 const String kLatestJsonUrl =
-    'https://raw.githubusercontent.com/devemberteam-ops/pyre/main/latest.json';
+    'https://raw.githubusercontent.com/KatAfterDark/Pyre---OAuth/main/latest.json';
 
 class UpdateInfo {
   final String latestVersion;

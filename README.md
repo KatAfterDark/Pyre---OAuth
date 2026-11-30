@@ -6,7 +6,7 @@
 
 **Bring your own model. Keep your cards and chats on your devices. Pyre handles the roleplay layer around them.**
 
-[Website](https://pyrechat.app) | [Download](https://github.com/devemberteam-ops/Pyre/releases/latest) | [Changelog](CHANGELOG.md) | [Privacy](docs/privacy-policy.md) | [Terms](docs/terms-of-service.md)
+[Website](https://pyrechat.app) | [Download](https://github.com/KatAfterDark/Pyre---OAuth/releases/latest) | [Changelog](CHANGELOG.md) | [Privacy](docs/privacy-policy.md) | [Terms](docs/terms-of-service.md)
 
 </div>
 
@@ -158,7 +158,7 @@ Pyre is open source under AGPL-3.0. It hosts no model, stores no cloud library, 
 
 ## Install
 
-Download builds from the [latest release](https://github.com/devemberteam-ops/Pyre/releases/latest).
+Download builds from the [latest release](https://github.com/KatAfterDark/Pyre---OAuth/releases/latest).
 
 ### Android
 
