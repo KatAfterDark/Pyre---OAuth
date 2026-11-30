@@ -83,10 +83,15 @@ class ChatGptAuthException implements Exception {
   final String message;
   final bool needsSignIn;
   final int? statusCode;
+
+  /// Network-level failure (no HTTP response) — safe to retry, e.g. Android
+  /// cut the socket while the app was in the background.
+  final bool transient;
   ChatGptAuthException(
     this.message, {
     this.needsSignIn = false,
     this.statusCode,
+    this.transient = false,
   });
   @override
   String toString() => message;
@@ -440,9 +445,11 @@ Future<ChatGptCredentials> exchangeChatGptCode({
   } on ChatGptAuthException {
     rethrow;
   } on TimeoutException {
-    throw ChatGptAuthException('Timed out talking to auth.openai.com.');
+    throw ChatGptAuthException('Timed out talking to auth.openai.com.',
+        transient: true);
   } catch (e) {
-    throw ChatGptAuthException('Could not reach auth.openai.com ($e).');
+    throw ChatGptAuthException('Could not reach auth.openai.com ($e).',
+        transient: true);
   } finally {
     if (client == null) c.close();
   }
@@ -831,6 +838,7 @@ class ChatGptLoginSession {
   // Best-effort twin on ::1 — some browsers resolve `localhost` to IPv6 first.
   HttpServer? _server6;
   final Completer<ChatGptCredentials> _done = Completer<ChatGptCredentials>();
+  final Completer<String> _code = Completer<String>();
   bool _exchanging = false;
 
   ChatGptLoginSession._(this.pkce, this.state, this._client)
@@ -847,6 +855,14 @@ class ChatGptLoginSession {
 
   Future<ChatGptCredentials> get result => _done.future;
   bool get isComplete => _done.isCompleted;
+
+  /// Completes when the browser hands the authorization code to the loopback
+  /// listener. The code is NOT exchanged automatically: at that moment Pyre
+  /// is usually still in the background behind the browser, and Android
+  /// aborts background network sockets ("Software caused connection abort").
+  /// The UI calls [finish] once the app is back in the foreground.
+  Future<String> get code => _code.future;
+  bool get hasCode => _code.isCompleted;
 
   static Future<ChatGptLoginSession> start({
     http.Client? client,
@@ -888,7 +904,8 @@ class ChatGptLoginSession {
       }
       String? error;
       try {
-        await _exchange(req.uri.query);
+        final c = extractAuthorizationCode(req.uri.query, expectedState: state);
+        if (!_code.isCompleted) _code.complete(c);
       } catch (e) {
         error = e.toString();
       }
@@ -896,7 +913,7 @@ class ChatGptLoginSession {
       res.headers.contentType = ContentType.html;
       res.write(_callbackPage(error));
       await res.close();
-      if (error == null || _done.isCompleted) unawaited(_closeServer());
+      if (error == null) unawaited(_closeServer());
     } catch (_) {
       try {
         await res.close();
@@ -905,25 +922,41 @@ class ChatGptLoginSession {
   }
 
   /// Manual fallback: the user pasted the redirect URL (or the code).
-  Future<ChatGptCredentials> completeWithPasted(String input) async {
-    await _exchange(input);
-    return result;
+  Future<ChatGptCredentials> completeWithPasted(String input) {
+    final c = extractAuthorizationCode(input, expectedState: state);
+    if (!_code.isCompleted) _code.complete(c);
+    return finish(c);
   }
 
-  Future<void> _exchange(String input) async {
-    if (_done.isCompleted) return;
-    final code = extractAuthorizationCode(input, expectedState: state);
+  /// Exchange [code] for tokens (call with the app in the foreground).
+  /// Network-level failures are retried a few times with a short backoff —
+  /// a just-resumed app can take a moment to get its connectivity back.
+  /// Safe to call again after a failure (the UI's "Try again").
+  Future<ChatGptCredentials> finish(
+    String code, {
+    int attempts = 3,
+    Duration backoff = const Duration(seconds: 2),
+  }) async {
+    if (_done.isCompleted) return result;
     if (_exchanging) {
       throw ChatGptAuthException('Already finishing the sign-in — hang on.');
     }
     _exchanging = true;
     try {
-      final creds = await exchangeChatGptCode(
-        code: code,
-        pkce: pkce,
-        client: _client,
-      );
-      if (!_done.isCompleted) _done.complete(creds);
+      for (var i = 1;; i++) {
+        try {
+          final creds = await exchangeChatGptCode(
+            code: code,
+            pkce: pkce,
+            client: _client,
+          );
+          if (!_done.isCompleted) _done.complete(creds);
+          return creds;
+        } on ChatGptAuthException catch (e) {
+          if (!e.transient || i >= attempts) rethrow;
+          await Future<void>.delayed(backoff * i);
+        }
+      }
     } finally {
       _exchanging = false;
     }
@@ -948,10 +981,10 @@ class ChatGptLoginSession {
 
   static String _callbackPage(String? error) {
     final ok = error == null;
-    final title = ok ? 'Signed in to Pyre' : 'Sign-in problem';
+    final title = ok ? 'Almost done!' : 'Sign-in problem';
     final body = ok
-        ? 'Your ChatGPT account is connected. Close this tab and switch back '
-            'to Pyre.'
+        ? 'Switch back to Pyre — it finishes connecting your ChatGPT account '
+            'as soon as it\'s on screen. You can close this tab.'
         : const HtmlEscape().convert(error);
     return '<!doctype html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'

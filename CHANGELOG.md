@@ -5,6 +5,17 @@ All notable changes to Pyre are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and Pyre follows a leading-digit `MAJOR.MINOR.PATCH` version.
 
+## [1.2.5] - 2026-11-30
+
+### Fixed
+
+- **ChatGPT sign-in: "Could not reach auth.openai.com (Software caused
+  connection abort)".** Android cuts the network for apps in the background,
+  and Pyre was trading the sign-in code for tokens while still behind the
+  browser. It now catches the code, waits until you switch back to Pyre, then
+  finishes, retrying a dropped connection automatically. If it still fails,
+  the sign-in dialog shows a **Try again** button.
+
 ## [1.2.4] - 2026-11-30
 
 Personal fork release ("Pyre OAuth").

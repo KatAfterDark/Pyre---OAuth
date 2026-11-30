@@ -638,12 +638,44 @@ void main() {
           .replace(queryParameters: {'code': 'the-code', 'state': session.state});
       final resp = await http.get(cb);
       expect(resp.statusCode, 200);
-      final got = await session.result;
+      // The listener only CATCHES the code; nothing is exchanged while the
+      // app may still be backgrounded behind the browser.
+      expect(await session.code, 'the-code');
+      expect(tokenCalls, isEmpty);
+      expect(session.isComplete, isFalse);
+      final got = await session.finish(await session.code);
+      expect(identical(await session.result, got), isTrue);
       expect(got.accountId, 'acct-123');
       expect(tokenCalls.single['grant_type'], 'authorization_code');
       expect(tokenCalls.single['code_verifier'], session.pkce.verifier);
       expect(tokenCalls.single['code'], 'the-code');
       await session.cancel();
+    });
+
+    test('a dropped connection during the exchange is retried', () async {
+      // First token call: the server slams the socket shut (like Android
+      // aborting a backgrounded app's connection). Second call succeeds.
+      final flaky = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var calls = 0;
+      flaky.listen((req) async {
+        calls++;
+        if (calls == 1) {
+          await req.response.detachSocket().then((s) => s.destroy());
+          return;
+        }
+        await utf8.decoder.bind(req).join();
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode(tokenResponse()));
+        await req.response.close();
+      });
+      chatGptTokenUrlOverride = 'http://127.0.0.1:${flaky.port}/oauth/token';
+      final session = await ChatGptLoginSession.start(port: 0);
+      final got = await session.finish('code-1',
+          backoff: const Duration(milliseconds: 10));
+      expect(got.accountId, 'acct-123');
+      expect(calls, 2);
+      await session.cancel();
+      await flaky.close(force: true);
     });
   });
 }

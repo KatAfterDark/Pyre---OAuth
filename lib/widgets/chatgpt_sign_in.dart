@@ -86,6 +86,10 @@ class _ChatGptSignInDialogState extends State<_ChatGptSignInDialog> {
   bool _showPaste = false;
   String? _error;
 
+  /// Code caught by the loopback listener, waiting to be exchanged.
+  String? _caughtCode;
+  bool _finishing = false;
+
   @override
   void initState() {
     super.initState();
@@ -102,6 +106,50 @@ class _ChatGptSignInDialogState extends State<_ChatGptSignInDialog> {
         }
       },
     );
+    widget.session.code.then((c) {
+      if (!mounted) return;
+      setState(() => _caughtCode = c);
+      _finishCaught();
+    });
+  }
+
+  /// Resolve once Pyre is the foreground app. Android cuts network sockets of
+  /// background apps, so the token exchange must wait for the user to switch
+  /// back from the browser.
+  Future<void> _waitUntilResumed() async {
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      return;
+    }
+    final resumed = Completer<void>();
+    final listener = AppLifecycleListener(onResume: () {
+      if (!resumed.isCompleted) resumed.complete();
+    });
+    try {
+      await resumed.future;
+    } finally {
+      listener.dispose();
+    }
+    // Give connectivity a beat to come back after the app wakes up.
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+  }
+
+  Future<void> _finishCaught() async {
+    final c = _caughtCode;
+    if (c == null || _finishing) return;
+    setState(() {
+      _finishing = true;
+      _error = null;
+    });
+    try {
+      await _waitUntilResumed();
+      if (!mounted) return;
+      await widget.session.finish(c);
+      // result.then() pops the dialog.
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _finishing = false);
+    }
   }
 
   @override
@@ -168,7 +216,11 @@ class _ChatGptSignInDialogState extends State<_ChatGptSignInDialog> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      widget.session.listening
+                      _caughtCode != null
+                          ? (_finishing
+                                ? 'Got it! Finishing the sign-in…'
+                                : 'Got your sign-in. Tap "Try again" to finish.')
+                          : widget.session.listening
                           ? 'Finish signing in in your browser — Pyre picks it '
                                 'up automatically when you\'re done.'
                           : 'Finish signing in in your browser, then paste the '
@@ -294,6 +346,22 @@ class _ChatGptSignInDialogState extends State<_ChatGptSignInDialog> {
               if (_error != null) ...[
                 const SizedBox(height: 8),
                 Text(_error!, style: small.copyWith(color: EmberColors.danger)),
+                if (_caughtCode != null && !_finishing) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('Try again'),
+                      onPressed: _finishCaught,
+                    ),
+                  ),
+                  Text(
+                    'If it keeps failing, the code may have expired — tap '
+                    '"Open again" to sign in once more.',
+                    style: small,
+                  ),
+                ],
               ],
             ],
           ),

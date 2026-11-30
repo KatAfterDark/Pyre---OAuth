@@ -1,5 +1,5 @@
 {
-  "latest": "1.2.4",
+  "latest": "1.2.5",
   "url": "https://github.com/KatAfterDark/Pyre---OAuth/releases/latest",
-  "notes": "Pyre OAuth 1.2.4 — personal fork. New: Sign in with ChatGPT (Plus/Pro) on Android: use your ChatGPT subscription as a provider instead of an API key. Installs as its own app (\"Pyre OAuth\") next to regular Pyre — move your library over with Backup → Restore."
+  "notes": "Pyre OAuth 1.2.5 — fixes ChatGPT sign-in failing with \"Software caused connection abort\": Pyre now finishes the sign-in once you switch back to it (Android blocks network for apps in the background), with automatic retries and a Try again button."
 }
