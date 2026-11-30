@@ -5,7 +5,9 @@ All notable changes to Pyre are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and Pyre follows a leading-digit `MAJOR.MINOR.PATCH` version.
 
-## [Unreleased]
+## [1.2.4] - 2026-11-30
+
+Personal fork release ("Pyre OAuth").
 
 ### Added
 
@@ -22,6 +24,13 @@ and Pyre follows a leading-digit `MAJOR.MINOR.PATCH` version.
   and structured output keep working; temperature / max tokens / sampler
   settings are ignored (the backend rejects them). See
   [docs/chatgpt-sign-in.md](docs/chatgpt-sign-in.md).
+
+### Changed
+
+- The fork installs as its own Android app, **Pyre OAuth**
+  (`app.pyre.client.oauth`), side by side with regular Pyre. Move chats and
+  characters over with Backup → Restore.
+- Download links and the in-app update check point at this fork's releases.
 
 ## [1.2.0] - 2026-07-07
 

@@ -48,7 +48,10 @@ android {
         // The TLD doesn't have to resolve to a real website. Just pick
         // something unique enough that it won't collide with another
         // publisher's app on the Play Store.
-        applicationId = "app.pyre.client"
+        // Fork: its own ID + label so it installs NEXT TO upstream Pyre instead
+        // of colliding with it (different signing key → Android would refuse
+        // the update). Data moves over via Backup → Restore.
+        applicationId = "app.pyre.client.oauth"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
@@ -60,10 +63,10 @@ android {
         // this is inert — applicationId stays `app.pyre.client` and the label
         // stays "Pyre", byte-identical to before. Paired with the
         // `--dart-define=PYRE_DEV=true` that flips the Dart-side data dir.
-        manifestPlaceholders["appLabel"] = "Pyre"
+        manifestPlaceholders["appLabel"] = "Pyre OAuth"
         if (System.getenv("PYRE_DEV") == "true") {
             applicationIdSuffix = ".dev"
-            manifestPlaceholders["appLabel"] = "Pyre Dev"
+            manifestPlaceholders["appLabel"] = "Pyre OAuth Dev"
         }
     }
 
